@@ -4,6 +4,8 @@ namespace App\Http\Controllers;
 
 use App\Models\Post;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Http;
+use Illuminate\Support\Facades\Log;
 
 class PostController extends Controller
 {
@@ -18,25 +20,36 @@ class PostController extends Controller
 
     public function create()
     {
-        $this->authorize('create', $post);
+        $this->authorize('create', Post::class);
 
         return view('posts.create');
     }
 
     public function store(Request $request)
     {
-        $this->authorize('store', $post);
-
-        $data = $request->validate([
-            'title'       => 'required|string|max:200',
-            'body'        => 'required|string|max:5000',
+        $validated = $request->validate([
+            'title' => 'required|max:255',
+            'body' => 'required',
         ]);
 
-        $post = $request->user()->posts()->create($data);
+        $post = Post::create([
+            ...$validated,
+            'user_id' => auth()->id(),
+        ]);
 
-        return redirect()
-            ->route('posts.show', $post)
-            ->with('success', 'Пост добавлен');
+        try {
+            Http::timeout(2)->post('http://localhost:8000/internal/broadcast', [
+                'id' => $post->id,
+                'title' => $post->title,
+                'body' => $post->body,
+                'author' => auth()->user()->name,
+                'created_at' => $post->created_at->toISOString(),
+            ]);
+        } catch (\Exception $e) {
+            Log::warning('WS broadcast failed: ' . $e->getMessage());
+        }
+
+        return redirect('/posts')->with('success', 'Пост создан');
     }
 
     public function show(Post $post)
