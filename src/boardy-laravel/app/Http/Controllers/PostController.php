@@ -4,8 +4,8 @@ namespace App\Http\Controllers;
 
 use App\Models\Post;
 use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Facades\Log;
+use Illuminate\Support\Facades\Redis;
 
 class PostController extends Controller
 {
@@ -37,24 +37,21 @@ class PostController extends Controller
             'user_id' => auth()->id(),
         ]);
 
-        try {
-            Http::timeout(2)->post('http://localhost:8000/internal/broadcast', [
-                'id' => $post->id,
-                'title' => $post->title,
-                'body' => $post->body,
-                'author' => auth()->user()->name,
-                'created_at' => $post->created_at->toISOString(),
-            ]);
-        } catch (\Exception $e) {
-            Log::warning('WS broadcast failed: ' . $e->getMessage());
-        }
-
-        return redirect('/posts')->with('success', 'Пост создан');
+       
+        Redis::publish('new_post', json_encode([
+            'id' => $post->id,
+            'title' => $post->title,
+            'body' => $post->body,
+            'author' => auth()->user()->name,
+            'created_at' => $post->created_at->toISOString(),
+        ]));
+        
+        return redirect('/posts');
     }
 
     public function show(Post $post)
     {
-        $post->load('author', 'comments.author'); 
+        $post->load('author'); 
         return view('posts.show', compact('post'));
     }
 

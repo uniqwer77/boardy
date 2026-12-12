@@ -1,110 +1,75 @@
-from fastapi import APIRouter, HTTPException, Depends
-from pydantic import BaseModel 
-from database import get_db
-import aiomysql
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
 from auth import get_current_user
+from routers.ws import manager
+from database import db_query, db_query_one, db_execute, db_insert
 
-router = APIRouter()
+router = APIRouter(prefix='/api')
 
-# Паттерн: получить дочерние записи по ID родителя 
-# JOIN подтягивает имя из связанной таблицы 
-
-@router.get("/api/posts/{post_id}/comments") 
-async def get_children(post_id: int): 
-    conn = await get_db() 
-    async with conn.cursor(aiomysql.DictCursor) as cur: 
-        await cur.execute( 
-            'SELECT c.id, c.body, c.created_at, ' 
-            'u.name AS author_name ' # ← имя из связанной таблицы 
-            'FROM comments c ' 
-            'JOIN users u ON c.author_id = u.id ' 
-            'WHERE c.post_id = %s ' # ← фильтр по родителю 
-            'ORDER BY c.created_at', 
-            (post_id,)
-            ) 
-        items = await cur.fetchall() 
-    conn.close() 
-    # datetime → строка (JSON не умеет datetime) 
-    for item in items: 
-        item['created_at'] = str(item['created_at']) 
-    return {'items': items, 'count': len(items)}
-
-
-#Паттерн: создать дочернюю запись
-#Pydantic-модель описывает входные данные
-#status_code=201 — ресурс создан (не 200!)
-
-class CommentCreate(BaseModel):
-    body: str # ← обязательное поле
-
-@router.post('/api/posts/{post_id}/comments', status_code=201)
-async def create_comment(post_id: int, data: CommentCreate, user = Depends(get_current_user)):
-    author_id = user['user_id']
-    if not data.body.strip(): # ← валидация: не пустой
-        raise HTTPException(status_code=422, detail='Текст пустой')
-    conn = await get_db()
-    async with conn.cursor() as cur:
-
-        #Проверяем что родитель существует
-        await cur.execute('SELECT id FROM posts WHERE id=%s', (post_id,))
-        if not await cur.fetchone():
-            conn.close()
-            raise HTTPException(status_code=404, detail='Родитель не найден')
-
-        #Создаём запись
-        await cur.execute(
-            'INSERT INTO comments (body, post_id, author_id) VALUES (%s,%s,%s)',
-            (data.body, post_id, author_id) 
-        )
-
-        await conn.commit()
-        new_id = cur.lastrowid
-    conn.close()
-    return {'id': new_id, 'body': data.body, 'status': 'created'}
+class CommentIn(BaseModel):
+    body: str = Field(..., min_length=1, max_length=2000)
+    author_name: str = Field(..., min_length=1, max_length=255)
 
 class CommentUpdate(BaseModel):
-    body: str
+    body: str = Field(..., min_length=1, max_length=2000)
 
-@router.put('/api/comments/{comment_id}')
-async def update_comment(comment_id: int, data: CommentUpdate, user = Depends(get_current_user)):
-    if not data.body.strip():  # Валидация: не пустой
-        raise HTTPException(status_code=422, detail='Текст пустой')
+@router.get('/posts/{post_id}/comments')
+async def list_comments(post_id: int):
+    rows = await db_query(
+        'SELECT * FROM comments WHERE post_id=%s ORDER BY created_at',
+        post_id
+    )
+    return rows
 
-    author_id = user['user_id']
-
-    conn = await get_db()
-
-    async with conn.cursor() as cur:
-        # Обновляем комментарий
-        await cur.execute(
-            'UPDATE comments SET body=%s WHERE id=%s AND author_id=%s',
-            (data.body, comment_id, author_id)
-        )
-        # rowcount == 0 → запись не найдена → 404
-        if cur.rowcount == 0:
-            conn.close()
-            raise HTTPException(status_code=404, detail='Комментарий не найден')
-        await conn.commit()
-
-    conn.close()
-
-    return {'id': comment_id, 'body': data.body, 'status': 'updated'}
-
-
-@router.delete('/api/comments/{comment_id}', status_code=204)
-async def delete_comment(comment_id: int, user = Depends(get_current_user)):
-    author_id = user['user_id']
-
-    conn = await get_db()
-
-    async with conn.cursor() as cur:
-        
-        await cur.execute('DELETE FROM comments WHERE id=%s AND author_id=%s', (comment_id, author_id))
-        
-        if cur.rowcount == 0:
-            conn.close()
-            raise HTTPException(status_code=404, detail='Комментарий не найден')
-        
-        await conn.commit()
+@router.post('/posts/{post_id}/comments')
+async def create_comment(post_id: int, data: CommentIn, user = Depends(get_current_user)):
+    author_id = int(user['sub'])
     
-    conn.close()
+    comment_id = await db_insert(
+        'INSERT INTO comments (post_id, author_id, author_name, body) VALUES (%s, %s, %s, %s)',
+        post_id, author_id, data.author_name, data.body
+    )
+    
+    comment = {
+        'id': comment_id,
+        'post_id': post_id,
+        'user_id': author_id,
+        'author_name': data.author_name,
+        'body': data.body,
+    }
+    await manager.broadcast({'type': 'new_comment', 'comment': comment})
+    return comment
+
+@router.put('/comments/{comment_id}')
+async def update_comment(comment_id: int, data: CommentUpdate, user = Depends(get_current_user)):
+    existing = await db_query_one('SELECT * FROM comments WHERE id=%s', comment_id)
+    if not existing:
+        raise HTTPException(404, 'Not found')
+        
+    if int(existing['author_id']) != int(user['sub']):
+        raise HTTPException(403, 'Not your comment')
+        
+    await db_execute('UPDATE comments SET body=%s WHERE id=%s', data.body, comment_id)
+    
+    await manager.broadcast({
+        'type': 'update_comment',
+        'comment': {'id': comment_id, 'body': data.body}
+    })
+    return {'id': comment_id, 'body': data.body}
+
+@router.delete('/comments/{comment_id}')
+async def delete_comment(comment_id: int, user = Depends(get_current_user)):
+    existing = await db_query_one('SELECT * FROM comments WHERE id=%s', comment_id)
+    if not existing:
+        raise HTTPException(404, 'Not found')
+        
+    if int(existing['author_id']) != int(user['sub']):
+        raise HTTPException(403, 'Not your comment')
+        
+    await db_execute('DELETE FROM comments WHERE id=%s', comment_id)
+    
+    await manager.broadcast({
+        'type': 'delete_comment',
+        'comment_id': comment_id
+    })
+    return {'ok': True}
